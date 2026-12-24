@@ -650,6 +650,15 @@ serve-stream-client-tuned requested-tuning inlining debug reclaim profile manife
         case ioWrite (to-bytes (render-ready-event tuning)) of
           _ -> serve-stream-loop (to-bytes "\n") (to-bytes "\r") (from-string source) ir env inlining tuning None empty-incremental-session
 
+-- A refusal keeps its diagnostic in memory even if the caller removes
+-- the sidecar. Replay it at the request revision without planning a build.
+render-replay-event: Nat -> Int -> RuntimeOutput -> String
+render-replay-event rev status output =
+  if output.status == pipeline-ok then render-done-event rev status "noop" 0 0 0 0
+  else case from-bytes (output.diagnostics) of
+    Some message -> render-error-event rev status message
+    None -> render-error-event rev status "invalid UTF-8 in cached diagnostic"
+
 #[diverges]
 serve-stream-loop: Bytes -> Bytes -> Path -> Path -> ServeEnv -> Bool -> CompileTuning -> Option (Bytes, RuntimeOutput) -> IncrementalSession -> [IO] Int
 serve-stream-loop newline cr source ir env inlining tuning previous session =
@@ -704,9 +713,9 @@ serve-stream-loop newline cr source ir env inlining tuning previous session =
                 status -> case ioWrite (to-bytes (render-error-event next-rev status msg)) of
                   _ -> serve-stream-loop newline cr source ir env inlining tuning None (invalidate-incremental-session session)
             Ok src -> case previous of
-              Some (old-src, old-out) | compare old-src src == 0 && old-out.status == pipeline-ok ->
+              Some (old-src, old-out) | compare old-src src == 0 ->
                 case write-resident-output ir previous old-out of
-                  status -> case ioWrite (to-bytes (render-done-event next-rev status "noop" 0 0 0 0)) of
+                  status -> case ioWrite (to-bytes (render-replay-event next-rev status old-out)) of
                     _ -> serve-stream-loop newline cr source ir env inlining tuning (Some (src, old-out)) session
               other -> case run-incremental-request-env True tuning env src session of
                 StepSuccess output next-session kind rechecked reused-bodies emitted-units reused-units ->

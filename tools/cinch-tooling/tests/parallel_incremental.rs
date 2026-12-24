@@ -462,16 +462,27 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     string(&plan, "event", "plan");
     string(&error, "event", "error");
     integer(&error, "status", 4);
-    // A second save of the same invalid bytes must still report the diagnostic.
+    // Identical invalid input replays the error directly, without a new plan.
     let message = error.get_str("message").expect("error diagnostic");
     assert!(!message.trim().is_empty());
+    let diagnostics = ir.with_extension("ll.diagnostics");
+    fs::remove_file(&diagnostics).unwrap();
+    fs::write(&ir, b"stale IR").unwrap();
+    let repeated = stream.request("rebuild\n");
+    assert_eq!(repeated.to_canonical(), error.to_canonical());
+    assert_eq!(fs::read_to_string(&diagnostics).unwrap(), message);
+    assert!(fs::read(&ir).unwrap().is_empty());
+
+    // Watch notifications still precede the cached reply.
+    string(&stream.request("changed Main.cinch\n"), "event", "watch");
+    assert_eq!(stream.event().to_canonical(), error.to_canonical());
+
+    // Explicit invalidation forces the same bytes through the checker again.
+    string(&stream.request("invalidate\n"), "event", "stats");
     let plan = stream.request("rebuild\n");
     string(&plan, "event", "plan");
     string(&plan, "kind", "full");
-    let repeated = stream.event();
-    string(&repeated, "event", "error");
-    integer(&repeated, "status", 4);
-    string(&repeated, "message", message);
+    assert_eq!(stream.event().to_canonical(), error.to_canonical());
     fs::write(&source, edited_body()).unwrap();
     let (plan, done) = stream.rebuild();
     string(&plan, "kind", "full");
