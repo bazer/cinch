@@ -704,7 +704,7 @@ serve-stream-loop newline cr source ir env inlining tuning previous session =
                 status -> case ioWrite (to-bytes (render-error-event next-rev status msg)) of
                   _ -> serve-stream-loop newline cr source ir env inlining tuning None (invalidate-incremental-session session)
             Ok src -> case previous of
-              Some (old-src, old-out) | compare old-src src == 0 ->
+              Some (old-src, old-out) | compare old-src src == 0 && old-out.status == pipeline-ok ->
                 case write-resident-output ir previous old-out of
                   status -> case ioWrite (to-bytes (render-done-event next-rev status "noop" 0 0 0 0)) of
                     _ -> serve-stream-loop newline cr source ir env inlining tuning (Some (src, old-out)) session

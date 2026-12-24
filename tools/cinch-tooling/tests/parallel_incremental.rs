@@ -462,6 +462,16 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     string(&plan, "event", "plan");
     string(&error, "event", "error");
     integer(&error, "status", 4);
+    // A second save of the same invalid bytes must still report the diagnostic.
+    let message = error.get_str("message").expect("error diagnostic");
+    assert!(!message.trim().is_empty());
+    let plan = stream.request("rebuild\n");
+    string(&plan, "event", "plan");
+    string(&plan, "kind", "full");
+    let repeated = stream.event();
+    string(&repeated, "event", "error");
+    integer(&repeated, "status", 4);
+    string(&repeated, "message", message);
     fs::write(&source, edited_body()).unwrap();
     let (plan, done) = stream.rebuild();
     string(&plan, "kind", "full");
