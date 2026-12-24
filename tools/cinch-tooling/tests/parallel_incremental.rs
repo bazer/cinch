@@ -403,8 +403,25 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     string(&ready, "strategy", "latency");
     integer(&ready, "workers", 2);
 
-    let (plan, done) = stream.rebuild();
+    stream.send("profile\n");
+    let phase = |stream: &mut Process, revision: i64, name: &str| {
+        let timing = stream.event();
+        string(&timing, "event", "timing");
+        string(&timing, "phase", name);
+        integer(&timing, "revision", revision);
+        at_least(&timing, "ns", 0);
+    };
+    phase(&mut stream, 1, "parse");
+    phase(&mut stream, 1, "resolve");
+    phase(&mut stream, 1, "plan");
+    let plan = stream.event();
     string(&plan, "event", "plan");
+    integer(&plan, "revision", 1);
+    string(&plan, "reason", "no-prior-success");
+    phase(&mut stream, 1, "check");
+    phase(&mut stream, 1, "emit");
+    let done = stream.event();
+    integer(&done, "revision", 1);
     string(&plan, "kind", "full");
     string(&done, "event", "done");
     integer(&done, "status", 0);
@@ -412,9 +429,22 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     at_least(&done, "emitted_units", 1);
     let cold_ir = fs::read(&ir).unwrap();
 
+    // Identical bytes skip every phase. IR reuse after a comment edit stops at planning.
+    let unchanged = stream.request("profile\n");
+    string(&unchanged, "event", "done");
+    string(&unchanged, "kind", "noop");
+    integer(&unchanged, "status", 0);
     fs::write(&source, sample("x + 1", "Int -> Int", "x * 2", "-- v2 comment only")).unwrap();
-    let (plan, done) = stream.rebuild();
+    stream.send("profile\n");
+    phase(&mut stream, 2, "parse");
+    phase(&mut stream, 2, "resolve");
+    phase(&mut stream, 2, "plan");
+    let plan = stream.event();
+    string(&plan, "event", "plan");
+    let done = stream.event();
+    string(&done, "event", "done");
     string(&plan, "kind", "noop");
+    string(&plan, "reason", "unchanged-items");
     integer(&plan, "dirty", 0);
     string(&done, "kind", "noop");
     integer(&done, "rechecked", 0);
@@ -424,6 +454,7 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     fs::write(&source, edited_body()).unwrap();
     let (plan, done) = stream.rebuild();
     string(&plan, "kind", "body-only");
+    string(&plan, "reason", "body-changed");
     integer(&plan, "dirty", 8);
     integer(&plan, "reused", 0);
     integer(&done, "status", 0);
@@ -443,6 +474,7 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     fs::write(&source, changed_signature).unwrap();
     let (plan, done) = stream.rebuild();
     string(&plan, "kind", "full");
+    string(&plan, "reason", "surface-changed");
     integer(&done, "status", 0);
     fs::write(&source, edited_body()).unwrap();
     let (_, done) = stream.rebuild();

@@ -223,3 +223,28 @@ Modules in `compiler/` follow the bootstrap subset rules:
 - **Latest checkpoint and Stage 3 grid results:** [`CHECKPOINT.md`](CHECKPOINT.md)
 - **Specification conformance matrix:** [`CONFORMANCE.md`](CONFORMANCE.md)
 - **Self-hosting architecture and acceptance criteria:** [`design/self-hosting.md`](../design/self-hosting.md)
+
+## Profiling a resident compilation
+
+Start a Stage 3 `--serve-stream` session and send `profile` on stdin in
+place of `rebuild`. It performs the same build and emits extra JSON lines
+for completed phases, in order. Each has `event` set to `timing`, the
+request `revision`, a `phase` name and elapsed monotonic nanoseconds in `ns`.
+
+- `parse` measures parsing the supplied bytes.
+- `resolve` includes target selection, expansion, overlays and resolution.
+- `plan` covers indexing and incremental planning.
+- `check` covers the retained checker and entry validation.
+- `emit` covers generation of runtime IR and the unit cache.
+
+The intervals exclude source reads, timing-event writes and final file
+publication. A failure may terminate early. The identical-input shortcut
+can go straight to `done` without a plan or timings. The ordinary
+`rebuild` command retains its event sequence and does not read the clock.
+A comment-only edit that reuses IR reports `parse`, `resolve` and `plan`
+but skips `check` and `emit`.
+
+A `plan` now includes `reason`. Full builds distinguish `no-prior-success`
+(including invalidation), `sensitive-declaration`, `surface-changed`,
+`missing-ir` and `overlay`. Other plans report `body-changed` or
+`unchanged-items`.

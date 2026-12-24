@@ -99,11 +99,12 @@ import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
 import data/list (any, elem, map, reverse)
 import data/list as list
-import data/machine (eq-u64, max-bound-u64, wrapping-i64-to-u64)
+import data/machine (eq-u64, max-bound-u64, saturating-sub-u64, wrapping-i64-to-u64)
 import data/nat (checked-to-i64, to-int)
 import data/path (Path, dirname, from-string, stem, to-string)
 import data/path as path
-import data/string (concat, from-bytes, to-bytes)
+import data/string (concat, from-bytes, from-u64, to-bytes)
+import effect/clock (monotonic-ns)
 import effect/fs (Error, IsFile, file-meta-kind, file-meta-size, read, rename, write)
 import effect/fs as fs
 import effect/process (command, run)
@@ -444,6 +445,18 @@ write-stream-text enabled text =
   if enabled then case ioWrite (to-bytes text) of _ -> ()
   else ()
 
+-- Only the explicit profile command reads the clock or emits extra lines.
+-- Use a new origin after writing each event to exclude pipe backpressure.
+checkpoint: Bool -> Nat -> String -> U64 -> [IO] U64
+checkpoint enabled rev phase start =
+  if enabled then do
+    end <- monotonic-ns
+    let ns = from-u64 (saturating-sub-u64 end start)
+    _ <- ioWrite (to-bytes ("{\"event\":\"timing\",\"revision\":" <> nat-to-string rev
+          <> ",\"phase\":\"" <> phase <> "\",\"ns\":" <> ns <> "}\n"))
+    monotonic-ns
+  else 0
+
 data ServeEnv = {
   profile: TargetProfile,
   inlining: Bool,
@@ -461,80 +474,80 @@ data ServeEnv = {
 -- --serve-stream). Uses REAPER item fingerprinting + INCR body-only recheck
 -- + LINK per-unit IR cache reuse when the surface holds, and falls back
 -- cleanly to the parallel full build on surface/proof/overlay changes.
-run-incremental-request-env: Bool -> CompileTuning -> ServeEnv -> Bytes -> IncrementalSession -> [IO] IncrementalStep
-run-incremental-request-env streaming tuning env src incoming-session = case env of
+run-incremental-request-env: Bool -> Bool -> CompileTuning -> ServeEnv -> Bytes -> IncrementalSession -> [IO] IncrementalStep
+run-incremental-request-env streaming timed tuning env src incoming-session = case env of
   ServeEnv profile inlining debug reclaim interfaces headers provider resolve retain-current source target-cache-key ->
     let session = session-for-target target-cache-key incoming-session
         next-rev = session.revision + 1
         use-inline = effective-inlining tuning inlining
-    in case parse-for-tuning tuning source src headers of
-      Failed bundle ->
-        let msg = render-bundle bundle in
-        StepFailure (failure-output msg pipeline-parse-failed) (invalidate-incremental-session session) msg pipeline-parse-failed
-      Parsed program (err : more) ->
-        let msg = render-bundle (Bundle source src (err : more)) in
-        StepFailure (failure-output msg pipeline-parse-failed) (invalidate-incremental-session session) msg pipeline-parse-failed
-      Parsed program [] -> case target-and-meta-view-io source profile src program of
-        Err message ->
-          StepFailure (failure-output message pipeline-check-refused) (invalidate-incremental-session session) message pipeline-check-refused
-        Ok view -> case object-source-conflict (view.modules) interfaces of
-          Some name ->
-            let msg = "bootstrap.object: module " <> name <> " is already supplied by the library object; rebuild the library to change it" in
-            StepFailure (failure-output msg pipeline-check-refused) (invalidate-incremental-session session) msg pipeline-check-refused
-          None ->
-            let overlays = (if bool/not (has-signature-overlay (view.modules)) then [] else
-                  case recheck-source-overlays profile src view interfaces interfaces [] of
-                    Ok (remaining, effective, rows) -> (case matched-object-overlays rows interfaces of
-                      Some (first : rest) -> first : rest
-                      other -> [])
-                    Err message -> []) in
-            let stage-resolve = \input -> case resolve input overlays of (resolved, errors, retained) -> (resolved, errors) in
-            case expand-stages-with-report check-and-retain stage-resolve (\unit -> interface-headers interfaces) view of
-              Err errors ->
-                let msg = render-source-diagnostics src errors in
-                StepFailure (failure-output msg pipeline-check-refused) (invalidate-incremental-session session) msg pipeline-check-refused
-              Ok (expanded, generated) -> case resolve expanded overlays of
-                (resolved, err : more, retained) ->
-                  let msg = render-source-diagnostics src (explain-expansion-errors expanded (err : more)) in
+    in do
+      start <- if timed then monotonic-ns else 0
+      let parsed = parse-for-tuning tuning source src headers
+      parsed-at <- checkpoint timed next-rev "parse" start
+      case parsed of
+        Failed bundle ->
+          let msg = render-bundle bundle in
+          StepFailure (failure-output msg pipeline-parse-failed) (invalidate-incremental-session session) msg pipeline-parse-failed
+        Parsed program (err : more) ->
+          let msg = render-bundle (Bundle source src (err : more)) in
+          StepFailure (failure-output msg pipeline-parse-failed) (invalidate-incremental-session session) msg pipeline-parse-failed
+        Parsed program [] -> case target-and-meta-view-io source profile src program of
+          Err message ->
+            StepFailure (failure-output message pipeline-check-refused) (invalidate-incremental-session session) message pipeline-check-refused
+          Ok view -> case object-source-conflict (view.modules) interfaces of
+            Some name ->
+              let msg = "bootstrap.object: module " <> name <> " is already supplied by the library object; rebuild the library to change it" in
+              StepFailure (failure-output msg pipeline-check-refused) (invalidate-incremental-session session) msg pipeline-check-refused
+            None ->
+              let overlays = (if bool/not (has-signature-overlay (view.modules)) then [] else
+                    case recheck-source-overlays profile src view interfaces interfaces [] of
+                        Ok (remaining, effective, rows) -> (case matched-object-overlays rows interfaces of
+                          Some (first : rest) -> first : rest
+                          other -> [])
+                        Err message -> []) in
+              let stage-resolve = \input -> case resolve input overlays of (resolved, errors, retained) -> (resolved, errors) in
+              case expand-stages-with-report check-and-retain stage-resolve (\unit -> interface-headers interfaces) view of
+                Err errors ->
+                  let msg = render-source-diagnostics src errors in
                   StepFailure (failure-output msg pipeline-check-refused) (invalidate-incremental-session session) msg pipeline-check-refused
-                (resolved, [], retained) ->
-                  let active-session = case overlays of [] -> session; first : rest -> empty-incremental-session in
-                  case plan-incremental-build active-session resolved of
-                    PlanReuseIr new-idx cached-ir reused-n ->
-                      case write-stream-text streaming (render-plan-event next-rev "noop" 0 reused-n) of
-                        _ -> StepSuccess (RuntimeOutput (to-bytes cached-ir) (to-bytes "") pipeline-ok) session "noop" 0 reused-n 0 0
-                    PlanBodyOnly new-idx dirty-list dirty-set dirty-n reused-n ->
-                      let rechecked = index-body-count new-idx in
-                      case write-stream-text streaming (render-plan-event next-rev "body-only" rechecked 0) of
-                        _ -> case retain-resolved-source profile (retain-current tuning retained) (resolved, []) of
-                          Err errors ->
-                            let msg = render-source-diagnostics src (explain-expansion-errors expanded errors) in
-                            StepFailure (failure-output msg pipeline-check-refused) (invalidate-incremental-session session) msg pipeline-check-refused
-                          Ok checked0 ->
-                            let checked = with-generated generated checked0 in
-                            case emit-runtime-program-for-profile-cached tuning profile use-inline debug reclaim checked (Some provider) (active-session.unit-cache) dirty-set of
-                              Err errors ->
-                                let msg = render-diagnostics errors in
-                                StepFailure (failure-output msg pipeline-emit-refused) (invalidate-incremental-session session) msg pipeline-emit-refused
-                              Ok (ir-text, next-cache, emitted-n, reused-units) ->
-                                let next-session = record-incremental-success session new-idx next-cache ir-text in
-                                StepSuccess (RuntimeOutput (to-bytes ir-text) (to-bytes "") pipeline-ok) next-session "body-only" rechecked 0 emitted-n reused-units
-                    PlanFullRebuild new-idx ->
-                      let total-bodies = index-body-count new-idx in
-                      case write-stream-text streaming (render-plan-event next-rev "full" total-bodies 0) of
-                        _ -> case retain-resolved-source profile (retain-current tuning retained) (resolved, []) of
-                          Err errors ->
-                            let msg = render-source-diagnostics src (explain-expansion-errors expanded errors) in
-                            StepFailure (failure-output msg pipeline-check-refused) (invalidate-incremental-session session) msg pipeline-check-refused
-                          Ok checked0 ->
-                            let checked = with-generated generated checked0 in
-                            case emit-runtime-program-for-profile-cached tuning profile use-inline debug reclaim checked (Some provider) empty-unit-ir-cache empty of
-                              Err errors ->
-                                let msg = render-diagnostics errors in
-                                StepFailure (failure-output msg pipeline-emit-refused) (invalidate-incremental-session session) msg pipeline-emit-refused
-                              Ok (ir-text, next-cache, emitted-n, reused-units) ->
-                                let next-session = record-incremental-success session new-idx next-cache ir-text in
-                                StepSuccess (RuntimeOutput (to-bytes ir-text) (to-bytes "") pipeline-ok) next-session "full" total-bodies 0 emitted-n reused-units
+                Ok (expanded, generated) -> case resolve expanded overlays of
+                  (resolved, err : more, retained) ->
+                    let msg = render-source-diagnostics src (explain-expansion-errors expanded (err : more)) in
+                    StepFailure (failure-output msg pipeline-check-refused) (invalidate-incremental-session session) msg pipeline-check-refused
+                  (resolved, [], retained) -> do
+                    resolved-at <- checkpoint timed next-rev "resolve" parsed-at
+                    let active-session = case overlays of [] -> session; first : rest -> empty-incremental-session
+                    let plan = plan-incremental-build active-session resolved
+                    _ <- checkpoint timed next-rev "plan" resolved-at
+                    let rebuild = \kind reason idx units dirty -> do
+                          let count = index-body-count idx
+                          _ <- write-stream-text streaming (render-plan-event next-rev kind count 0 reason)
+                          before-check <- if timed then monotonic-ns else 0
+                          let result = retain-resolved-source profile (retain-current tuning retained) (resolved, [])
+                          checked-at <- checkpoint timed next-rev "check" before-check
+                          case result of
+                            Err errors ->
+                              let msg = render-source-diagnostics src (explain-expansion-errors expanded errors) in
+                              StepFailure (failure-output msg pipeline-check-refused) (invalidate-incremental-session session) msg pipeline-check-refused
+                            Ok checked0 -> do
+                              let checked = with-generated generated checked0
+                              let emitted = emit-runtime-program-for-profile-cached tuning profile use-inline debug reclaim checked (Some provider) units dirty
+                              _ <- checkpoint timed next-rev "emit" checked-at
+                              case emitted of
+                                Err errors ->
+                                  let msg = render-diagnostics errors in
+                                  StepFailure (failure-output msg pipeline-emit-refused) (invalidate-incremental-session session) msg pipeline-emit-refused
+                                Ok (ir-text, next-cache, emitted-n, reused-units) ->
+                                  let next-session = record-incremental-success session idx next-cache ir-text in
+                                  StepSuccess (RuntimeOutput (to-bytes ir-text) (to-bytes "") pipeline-ok) next-session kind count 0 emitted-n reused-units
+                    case plan of
+                      PlanReuseIr new-idx cached-ir reused-n ->
+                        case write-stream-text streaming (render-plan-event next-rev "noop" 0 reused-n "unchanged-items") of
+                          _ -> StepSuccess (RuntimeOutput (to-bytes cached-ir) (to-bytes "") pipeline-ok) session "noop" 0 reused-n 0 0
+                      PlanBodyOnly new-idx dirty-list dirty-set dirty-n reused-n ->
+                        rebuild "body-only" "body-changed" new-idx (active-session.unit-cache) dirty-set
+                      PlanFullRebuild new-idx reason ->
+                        rebuild "full" (case overlays of [] -> reason; _ -> "overlay") new-idx empty-unit-ir-cache empty
 
 -- Hold the admitted contracts and provider for the life of the session.
 -- Each newline on stdin requests an IR build from the current source
@@ -580,7 +593,7 @@ serve-object-builds newline source ir tuning env previous session = case ioRead 
           (case write-resident-output ir previous old-output of
             status -> case ioWrite (to-bytes (int-to-string status <> "\n")) of
               _ -> serve-object-builds newline source ir tuning env (Some (src, old-output)) session)
-        other -> case run-incremental-request-env False tuning env src session of
+        other -> case run-incremental-request-env False False tuning env src session of
           StepSuccess output next-session kind rechecked reused-bodies emitted-units reused-units ->
             (case write-resident-output ir previous output of
               status -> case ioWrite (to-bytes (int-to-string status <> "\n")) of
@@ -621,6 +634,7 @@ read-stdin-bytes newline cr acc = case ioRead 1 of
 -- Streaming JSONL incremental server (--serve-stream).
 -- Commands on stdin (one per line):
 --   "" or "rebuild"       -> incremental compile, streaming plan + done/error JSONL events
+--   "profile"             -> rebuild with timing events for completed phases
 --   "mode latency"        -> switch to low-latency hot-reload strategy
 --   "mode throughput"     -> switch to full-build throughput strategy
 --   "workers N"           -> dynamically adjust worker pool budget
@@ -693,7 +707,7 @@ serve-stream-loop newline cr source ir env inlining tuning previous session =
           None ->
             case ioWrite (to-bytes (render-error-event (session.revision) pipeline-bad-args ("invalid worker count: " <> arg))) of
               _ -> serve-stream-loop newline cr source ir env inlining tuning previous session
-      else if cmd == "" || cmd == "rebuild" || string-starts-with "changed " cmd then
+      else if cmd == "" || cmd == "rebuild" || cmd == "profile" || string-starts-with "changed " cmd then
         let next-rev = session.revision + 1
             watch-notice = (if string-starts-with "changed " cmd then "{\"event\":\"watch\",\"revision\":" <> nat-to-string next-rev <> ",\"trigger\":\"" <> string-drop 8 cmd <> "\"}\n" else "")
         in case (if watch-notice == "" then () else case ioWrite (to-bytes watch-notice) of _ -> ()) of
@@ -708,7 +722,7 @@ serve-stream-loop newline cr source ir env inlining tuning previous session =
                 case write-resident-output ir previous old-out of
                   status -> case ioWrite (to-bytes (render-done-event next-rev status "noop" 0 0 0 0)) of
                     _ -> serve-stream-loop newline cr source ir env inlining tuning (Some (src, old-out)) session
-              other -> case run-incremental-request-env True tuning env src session of
+              other -> case run-incremental-request-env True (cmd == "profile") tuning env src session of
                 StepSuccess output next-session kind rechecked reused-bodies emitted-units reused-units ->
                   case write-resident-output ir previous output of
                     status -> case ioWrite (to-bytes (render-done-event next-rev status kind rechecked reused-bodies emitted-units reused-units)) of

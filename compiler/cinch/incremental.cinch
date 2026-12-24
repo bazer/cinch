@@ -281,7 +281,7 @@ index-resolved-program program =
 data IncrementalPlan
   | PlanReuseIr: ProgramIndex -> String -> Nat -> IncrementalPlan
   | PlanBodyOnly: ProgramIndex -> list/List String -> HashMap String Nat -> Nat -> Nat -> IncrementalPlan
-  | PlanFullRebuild: ProgramIndex -> IncrementalPlan
+  | PlanFullRebuild: ProgramIndex -> String -> IncrementalPlan
 
 data IncrementalSession = {
   revision: Nat,
@@ -345,17 +345,18 @@ plan-incremental-build session resolved =
   let new-idx = index-resolved-program resolved in
   case session of
     IncrementalSession rev old-opt units last-ir profile-key -> case old-opt of
-      None -> PlanFullRebuild new-idx
+      None -> PlanFullRebuild new-idx "no-prior-success"
       Some (ProgramIndex old-surface old-sens old-hashes old-names old-deps old-rev) ->
         case new-idx of
           ProgramIndex new-surface new-sens new-hashes new-names new-deps new-rev ->
-            if old-sens || new-sens || old-surface /= new-surface then PlanFullRebuild new-idx
+            if old-sens || new-sens then PlanFullRebuild new-idx "sensitive-declaration"
+            else if old-surface /= new-surface then PlanFullRebuild new-idx "surface-changed"
             else case find-dirty-bodies new-names old-hashes new-hashes [] empty 0 of
               (dirty-list, dirty-set, dirty-n, reused-n) ->
                 if dirty-n == 0 then
                   (case last-ir of
                     Some ir -> PlanReuseIr new-idx ir reused-n
-                    None -> PlanFullRebuild new-idx)
+                    None -> PlanFullRebuild new-idx "missing-ir")
                 else
                   let ir-dirty = expand-ir-dirty dirty-list old-rev new-rev dirty-set in
                   PlanBodyOnly new-idx dirty-list ir-dirty dirty-n reused-n
@@ -372,13 +373,14 @@ render-ready-event tuning = json-line (
       (JObj "lowering_scope" (JStr (lowering-scope-name (tuning-lowering-scope tuning)))
         (JObj "workers" (JNum (to-int (tuning.workers))) JObjEnd))))
 
-render-plan-event: Nat -> String -> Nat -> Nat -> String
-render-plan-event rev kind dirty reused = json-line (
+render-plan-event: Nat -> String -> Nat -> Nat -> String -> String
+render-plan-event rev kind dirty reused reason = json-line (
   JObj "event" (JStr "plan")
     (JObj "revision" (JNum (to-int rev))
       (JObj "kind" (JStr kind)
         (JObj "dirty" (JNum (to-int dirty))
-          (JObj "reused" (JNum (to-int reused)) JObjEnd)))))
+          (JObj "reused" (JNum (to-int reused))
+            (JObj "reason" (JStr reason) JObjEnd))))))
 
 render-done-event: Nat -> Int -> String -> Nat -> Nat -> Nat -> Nat -> String
 render-done-event rev status kind rechecked reused-bodies emitted-units reused-units = json-line (
