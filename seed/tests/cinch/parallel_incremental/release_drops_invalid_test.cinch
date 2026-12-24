@@ -1,0 +1,7 @@
+-- expect: refuse "Bool"
+#[test_only]
+bad: Int
+bad = True
+
+main: Int
+main = 4

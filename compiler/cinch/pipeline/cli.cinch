@@ -682,9 +682,10 @@ serve-stream-loop newline cr source ir env inlining tuning previous session =
         case parse-compile-strategy arg of
           Some next-strat ->
             let next-tuning = tuning-with-strategy next-strat tuning
-                changed-inline = effective-inlining tuning inlining /= effective-inlining next-tuning inlining
-                next-session = if changed-inline then invalidate-incremental-session session else session
-                next-prev = if changed-inline then None else previous
+                -- Release strips test declarations even if inlining stays on.
+                changed-mode = next-strat /= tuning.strategy
+                next-session = if changed-mode then invalidate-incremental-session session else session
+                next-prev = if changed-mode then None else previous
             in case ioWrite (to-bytes (render-stats-event next-session next-tuning)) of
               _ -> serve-stream-loop newline cr source ir env inlining next-tuning next-prev next-session
           None ->

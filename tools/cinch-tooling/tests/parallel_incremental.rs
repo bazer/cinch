@@ -522,6 +522,50 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     stage.unchanged();
 }
 
+#[test]
+fn mode_change_discards_cached_refusal_even_when_inlining_stays_on() {
+    let stage = Stage::admitted();
+    let temp = sys::TempDir::new("cinch-stream-mode-").unwrap();
+    let root = temp.path();
+    let source = root.join("Main.cinch");
+    let ir = root.join("stream.ll");
+    let fixture = sys::find_repo_root()
+        .join("seed/tests/cinch/parallel_incremental/release_drops_invalid_test.cinch");
+    fs::copy(fixture, &source).unwrap();
+    let mut arguments = vec!["--serve-stream".into(), "--inline".into(), "-j".into(), "2".into()];
+    arguments.extend(stage.provider());
+    arguments.extend([display(&source), display(&ir)]);
+    let mut stream = Process::spawn(stage.command(&arguments, root));
+    string(&stream.event(), "event", "ready");
+    string(&stream.request("mode throughput\n"), "strategy", "throughput");
+    let (plan, error) = stream.rebuild();
+    string(&plan, "kind", "full");
+    string(&error, "event", "error");
+    integer(&error, "status", 4);
+    assert_eq!(stream.request("rebuild\n").to_canonical(), error.to_canonical());
+
+    // Release strips the invalid test declaration. Switching back must check it again.
+    string(&stream.request("mode release\n"), "strategy", "release");
+    let plan = stream.request("rebuild\n");
+    string(&plan, "event", "plan");
+    string(&plan, "kind", "full");
+    let done = stream.event();
+    string(&done, "event", "done");
+    integer(&done, "status", 0);
+    assert!(!fs::read(&ir).unwrap().is_empty());
+    string(&stream.request("mode throughput\n"), "strategy", "throughput");
+    string(&stream.request("rebuild\n"), "kind", "full");
+    let restored = stream.event();
+    string(&restored, "event", "error");
+    integer(&restored, "status", 4);
+    integer(&restored, "revision", 2);
+    string(&restored, "message", error.get_str("message").unwrap());
+    assert!(fs::read(&ir).unwrap().is_empty());
+    stream.send("quit\n");
+    stream.wait(RUN_TIMEOUT).expect_code(0, "serve-stream shutdown");
+    stage.unchanged();
+}
+
 fn clang() -> String {
     std::env::var("CINCH_CLANG").ok().filter(|value| !value.is_empty())
         .unwrap_or_else(|| {
